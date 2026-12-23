@@ -26,6 +26,9 @@ android {
 }
 
 dependencies {
+    implementation("com.google.ai.edge.litert:litert:2.1.6")
+    testImplementation("junit:junit:4.13.2")
+    implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("androidx.activity:activity-ktx:1.10.1")
 
     implementation("androidx.camera:camera-camera2:1.4.2")
