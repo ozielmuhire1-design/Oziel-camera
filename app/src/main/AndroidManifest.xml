@@ -15,6 +15,8 @@
         android:maxSdkVersion="28" />
 
     <application
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="false"
         android:label="Oziel Camera"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
