@@ -2,73 +2,157 @@ package com.oziel.camera
 
 import android.Manifest
 import android.app.Activity
+import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
-class MainActivity : Activity() {
+import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 
-    private lateinit var report: TextView
-    private lateinit var cameraManager: CameraManager
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-    private val permissionCode = 101
+class MainActivity : ComponentActivity() {
+
+    private lateinit var previewView: PreviewView
+    private lateinit var statusText: TextView
+
+    private lateinit var permissionLauncher:
+        ActivityResultLauncher<Array<String>>
+
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+
+    private var lensFacing = CameraSelector.LENS_FACING_BACK
+
+    private val flashModes = intArrayOf(
+        ImageCapture.FLASH_MODE_OFF,
+        ImageCapture.FLASH_MODE_AUTO,
+        ImageCapture.FLASH_MODE_ON
+    )
+
+    private var flashIndex = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        cameraManager =
-            getSystemService(CAMERA_SERVICE) as CameraManager
+        permissionLauncher =
+            registerForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions()
+            ) { results ->
 
-        val layout = LinearLayout(this).apply {
+                val granted = results.values.all { it }
+
+                if (granted) {
+                    startCamera()
+                } else {
+                    showMessage("Camera permission is required.")
+                }
+            }
+
+        createInterface()
+        checkPermissions()
+    }
+
+    private fun createInterface() {
+
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 32, 24, 24)
-            setBackgroundColor(Color.rgb(15, 18, 25))
+            setBackgroundColor(Color.rgb(12, 14, 19))
+            setPadding(dp(10), dp(12), dp(10), dp(12))
         }
 
         val title = TextView(this).apply {
             text = "OZIEL CAMERA"
             textSize = 27f
+            gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(2))
         }
 
-        val subtitle = TextView(this).apply {
-            text = "CAMERA HARDWARE DIAGNOSTICS"
-            textSize = 12f
-            setTextColor(Color.LTGRAY)
-            gravity = Gravity.CENTER
-        }
-
-        val scanButton = Button(this).apply {
-            text = "SCAN CAMERA HARDWARE"
-            setOnClickListener { checkPermissionAndScan() }
-        }
-
-        report = TextView(this).apply {
-            text = "Welcome to Oziel Camera.\\n\\nPress SCAN to inspect your cameras."
+        statusText = TextView(this).apply {
+            text = "Preparing camera..."
             textSize = 13f
-            setTextColor(Color.WHITE)
-            setPadding(8, 24, 8, 24)
+            gravity = Gravity.CENTER
+            setTextColor(Color.LTGRAY)
+            setPadding(0, dp(4), 0, dp(10))
         }
 
-        val scroll = ScrollView(this).apply {
-            addView(report)
+        previewView = PreviewView(this).apply {
+            implementationMode =
+                PreviewView.ImplementationMode.COMPATIBLE
+
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            setBackgroundColor(Color.BLACK)
         }
 
-        layout.addView(title)
-        layout.addView(subtitle)
-        layout.addView(scanButton)
-        layout.addView(
-            scroll,
+        val captureButton = Button(this).apply {
+            text = "TAKE PHOTO"
+            textSize = 16f
+            setOnClickListener {
+                takePhoto()
+            }
+        }
+
+        val switchButton = Button(this).apply {
+            text = "SWITCH"
+            setOnClickListener {
+                switchCamera()
+            }
+        }
+
+        val flashButton = Button(this).apply {
+            text = "FLASH OFF"
+            setOnClickListener {
+                changeFlashMode()
+            }
+        }
+
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        controls.addView(
+            switchButton,
+            LinearLayout.LayoutParams(0, dp(58), 1f)
+        )
+
+        controls.addView(
+            captureButton,
+            LinearLayout.LayoutParams(0, dp(58), 1.5f)
+        )
+
+        controls.addView(
+            flashButton,
+            LinearLayout.LayoutParams(0, dp(58), 1f)
+        )
+
+        root.addView(title)
+
+        root.addView(statusText)
+
+        root.addView(
+            previewView,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -76,171 +160,237 @@ class MainActivity : Activity() {
             )
         )
 
-        setContentView(layout)
+        root.addView(controls)
+
+        setContentView(root)
+
+        flashButton.tag = "flash"
     }
 
-    private fun checkPermissionAndScan() {
-        if (checkSelfPermission(Manifest.permission.CAMERA)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(
-                arrayOf(Manifest.permission.CAMERA),
-                permissionCode
-            )
-        } else {
-            scanCameras()
-        }
-    }
+    private fun checkPermissions() {
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(
-            requestCode, permissions, grantResults
+        val required = mutableListOf(
+            Manifest.permission.CAMERA
         )
 
-        if (requestCode == permissionCode &&
-            grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED
-        ) {
-            scanCameras()
+        if (Build.VERSION.SDK_INT <= 28) {
+            required.add(
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            )
+        }
+
+        val missing = required.filter {
+            checkSelfPermission(it) !=
+                PackageManager.PERMISSION_GRANTED
+        }
+
+        if (missing.isEmpty()) {
+            startCamera()
         } else {
-            Toast.makeText(
-                this,
-                "Camera permission is required.",
-                Toast.LENGTH_LONG
-            ).show()
+            permissionLauncher.launch(missing.toTypedArray())
         }
     }
 
-    private fun scanCameras() {
-        val output = StringBuilder()
+    private fun startCamera() {
 
-        output.appendLine("OZIEL CAMERA DIAGNOSTIC")
-        output.appendLine("==============================")
-        output.appendLine("Device: ${android.os.Build.MODEL}")
-        output.appendLine("Android: ${android.os.Build.VERSION.RELEASE}")
-        output.appendLine("SDK: ${android.os.Build.VERSION.SDK_INT}")
-        output.appendLine()
+        statusText.text = "Starting camera..."
 
-        try {
-            val cameraIds = cameraManager.cameraIdList
+        val future = ProcessCameraProvider.getInstance(this)
 
-            output.appendLine("CAMERAS FOUND: ${cameraIds.size}")
-            output.appendLine()
+        future.addListener({
 
-            for (id in cameraIds) {
-                val c = cameraManager.getCameraCharacteristics(id)
+            try {
+                cameraProvider = future.get()
+                bindCamera()
 
-                val facing = when (
-                    c.get(CameraCharacteristics.LENS_FACING)
-                ) {
-                    CameraCharacteristics.LENS_FACING_BACK -> "BACK"
-                    CameraCharacteristics.LENS_FACING_FRONT -> "FRONT"
-                    CameraCharacteristics.LENS_FACING_EXTERNAL -> "EXTERNAL"
-                    else -> "UNKNOWN"
-                }
-
-                val level = when (
-                    c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
-                ) {
-                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
-                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
-                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
-                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
-                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
-                    else -> "UNKNOWN"
-                }
-
-                output.appendLine("------------------------------")
-                output.appendLine("CAMERA ID: $id")
-                output.appendLine("FACING: $facing")
-                output.appendLine("HARDWARE LEVEL: $level")
-
-                val sensor = c.get(
-                    CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE
-                )
-                output.appendLine("PIXEL ARRAY: $sensor")
-
-                val physical = c.get(
-                    CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE
-                )
-                output.appendLine("SENSOR SIZE: $physical")
-
-                val orientation = c.get(
-                    CameraCharacteristics.SENSOR_ORIENTATION
-                )
-                output.appendLine("ORIENTATION: $orientation")
-
-                val iso = c.get(
-                    CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE
-                )
-                output.appendLine("ISO RANGE: $iso")
-
-                val exposure = c.get(
-                    CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE
-                )
-                output.appendLine("EXPOSURE RANGE: $exposure")
-
-                val flash = c.get(
-                    CameraCharacteristics.FLASH_INFO_AVAILABLE
-                )
-                output.appendLine("FLASH: $flash")
-
-                val autofocus = c.get(
-                    CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
-                )
-                output.appendLine(
-                    "AF MODES: ${autofocus?.contentToString()}"
-                )
-
-                val capabilities = c.get(
-                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
-                )
-
-                output.appendLine(
-                    "CAPABILITIES: ${capabilities?.contentToString()}"
-                )
-
-                val map = c.get(
-                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
-                )
-
-                val jpegSizes = map?.getOutputSizes(
-                    android.graphics.ImageFormat.JPEG
-                )
-
-                output.appendLine("JPEG OUTPUT SIZES:")
-                jpegSizes?.forEach {
-                    output.appendLine("  ${it.width} x ${it.height}")
-                }
-
-                val rawSizes = map?.getOutputSizes(
-                    android.graphics.ImageFormat.RAW_SENSOR
-                )
-
-                output.appendLine("RAW OUTPUT SIZES:")
-                if (rawSizes.isNullOrEmpty()) {
-                    output.appendLine("  Not available")
-                } else {
-                    rawSizes.forEach {
-                        output.appendLine("  ${it.width} x ${it.height}")
-                    }
-                }
-
-                output.appendLine()
+            } catch (e: Exception) {
+                statusText.text = "Camera initialization failed."
+                showMessage(e.message ?: "Camera error")
             }
 
-            output.appendLine("==============================")
-            output.appendLine("DIAGNOSTIC COMPLETE")
+        }, mainExecutor)
+    }
+
+    private fun bindCamera() {
+
+        val provider = cameraProvider ?: return
+
+        val selector = CameraSelector.Builder()
+            .requireLensFacing(lensFacing)
+            .build()
+
+        try {
+
+            provider.unbindAll()
+
+            val preview = Preview.Builder()
+                .build()
+
+            preview.setSurfaceProvider(
+                previewView.surfaceProvider
+            )
+
+            imageCapture = ImageCapture.Builder()
+                .setCaptureMode(
+                    ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+                )
+                .setJpegQuality(95)
+                .setFlashMode(
+                    ImageCapture.FLASH_MODE_OFF
+                )
+                .build()
+
+            camera = provider.bindToLifecycle(
+                this,
+                selector,
+                preview,
+                imageCapture
+            )
+
+            flashIndex = 0
+
+            statusText.text =
+                if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                    "REAR CAMERA • READY"
+                } else {
+                    "FRONT CAMERA • READY"
+                }
 
         } catch (e: Exception) {
-            output.appendLine("DIAGNOSTIC ERROR")
-            output.appendLine(e.toString())
+
+            statusText.text = "Unable to start selected camera."
+
+            lensFacing =
+                if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                    CameraSelector.LENS_FACING_FRONT
+                } else {
+                    CameraSelector.LENS_FACING_BACK
+                }
+
+            showMessage(
+                e.message ?: "Camera unavailable"
+            )
+        }
+    }
+
+    private fun takePhoto() {
+
+        val capture = imageCapture ?: run {
+            showMessage("Camera is not ready.")
+            return
         }
 
-        report.text = output.toString()
+        statusText.text = "Capturing photo..."
+
+        val timestamp = SimpleDateFormat(
+            "yyyyMMdd_HHmmss",
+            Locale.US
+        ).format(Date())
+
+        val values = ContentValues().apply {
+            put(
+                MediaStore.Images.Media.DISPLAY_NAME,
+                "Oziel_$timestamp.jpg"
+            )
+
+            put(
+                MediaStore.Images.Media.MIME_TYPE,
+                "image/jpeg"
+            )
+
+            if (Build.VERSION.SDK_INT >= 29) {
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "Pictures/Oziel Camera"
+                )
+            }
+        }
+
+        val options = ImageCapture.OutputFileOptions.Builder(
+            contentResolver,
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            values
+        ).build()
+
+        capture.takePicture(
+            options,
+            mainExecutor,
+            object : ImageCapture.OnImageSavedCallback {
+
+                override fun onImageSaved(
+                    result: ImageCapture.OutputFileResults
+                ) {
+                    statusText.text = "PHOTO SAVED • READY"
+
+                    showMessage(
+                        "Photo saved in Pictures/Oziel Camera"
+                    )
+                }
+
+                override fun onError(
+                    exception: ImageCaptureException
+                ) {
+                    statusText.text = "Photo capture failed."
+
+                    showMessage(
+                        exception.message ?: "Capture error"
+                    )
+                }
+            }
+        )
+    }
+
+    private fun switchCamera() {
+
+        lensFacing =
+            if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraSelector.LENS_FACING_FRONT
+            } else {
+                CameraSelector.LENS_FACING_BACK
+            }
+
+        bindCamera()
+    }
+
+    private fun changeFlashMode() {
+
+        val activeCamera = camera
+        val capture = imageCapture
+
+        if (activeCamera == null || capture == null) {
+            showMessage("Camera is not ready.")
+            return
+        }
+
+        if (!activeCamera.cameraInfo.hasFlashUnit()) {
+            showMessage("Flash is not available on this camera.")
+            return
+        }
+
+        flashIndex = (flashIndex + 1) % flashModes.size
+
+        val mode = flashModes[flashIndex]
+
+        capture.flashMode = mode
+
+        val label = when (mode) {
+            ImageCapture.FLASH_MODE_AUTO -> "FLASH AUTO"
+            ImageCapture.FLASH_MODE_ON -> "FLASH ON"
+            else -> "FLASH OFF"
+        }
+
+        statusText.text = label
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
+
+    private fun showMessage(message: String) {
+        Toast.makeText(
+            this,
+            message,
+            Toast.LENGTH_SHORT
+        ).show()
     }
 }
