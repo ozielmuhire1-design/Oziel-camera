@@ -585,35 +585,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun zoomBy(factor: Float) {
-
-        val activeCamera = camera ?: return
-
-        val zoomState = activeCamera.cameraInfo.zoomState.value
-            ?: return
-
-        val current = zoomState.zoomRatio
-
-        val target = (current * factor).coerceIn(
-            zoomState.minZoomRatio,
-            zoomState.maxZoomRatio
-        )
-
-        val zoomFuture =
-            activeCamera.cameraControl.setZoomRatio(target)
-
-        zoomFuture.addListener({
-            try {
-                zoomFuture.get()
-            } catch (e: Exception) {
-                if (camera === activeCamera &&
-                    !isFinishing && !isDestroyed
-                ) {
-                    showMessage(
-                        "Unable to change zoom. Please try again."
-                    )
-                }
-            }
-        }, mainExecutor)
+        showMessage("Zoom temporarily disabled during camera testing.")
     }
 
     private fun changeExposure(direction: Int) {
