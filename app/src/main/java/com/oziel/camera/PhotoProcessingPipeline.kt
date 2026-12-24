@@ -9,20 +9,13 @@ import android.util.Log
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Central photo-processing pipeline.
- *
- * Guarantees:
- * - Original JPEG is never modified.
- * - Only one processing operation runs at a time.
- * - AI failure falls back to a fresh decoded original.
- * - Enhanced output is saved separately.
- * - Bitmaps and processing state are cleaned up.
- * - UI callbacks are delivered on the main thread.
- */
 object PhotoProcessingPipeline {
 
     private const val TAG = "OzielPhotoPipeline"
+
+    // AI needs more temporary memory than natural enhancement.
+    private const val AI_REQUIRED_FREE_HEAP =
+        24L * 1024L * 1024L
 
     private val executor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "Oziel-Photo-Pipeline").apply {
@@ -39,21 +32,23 @@ object PhotoProcessingPipeline {
         val message: String
     )
 
+    private fun availableHeapBytes(): Long {
+        val runtime = Runtime.getRuntime()
+        val used = runtime.totalMemory() - runtime.freeMemory()
+        return (runtime.maxMemory() - used).coerceAtLeast(0L)
+    }
+
     fun process(
         context: Context,
         originalUri: Uri,
         onComplete: (ProcessingResult) -> Unit
     ): Boolean {
-
-        if (!busy.compareAndSet(false, true)) {
-            return false
-        }
+        if (!busy.compareAndSet(false, true)) return false
 
         val app = context.applicationContext
 
         return try {
             executor.execute {
-
                 var bitmap: Bitmap? = null
                 var processingRegistered = false
 
@@ -61,153 +56,132 @@ object PhotoProcessingPipeline {
                     OzielCameraCore.initialize(app)
 
                     processingRegistered = OzielCameraCore.beginProcessing()
+
                     if (!processingRegistered) {
                         throw IllegalStateException(
-                            "Unable to register photo processing operation."
+                            "Unable to register photo processing."
                         )
                     }
+
                     OzielCameraCore.logRuntimeSnapshot()
 
-                    if (!OzielCameraCore.canStartHeavyProcessing()) {
+                    bitmap = PhotoBitmapDecoder.decode(app, originalUri)
+
+                    if (bitmap == null) {
                         ProcessingResult(
                             null,
                             false,
-                            "Original saved; enhancement skipped to protect device memory."
+                            "Original saved; insufficient memory for enhancement."
                         )
                     } else {
+                        val aiAllowed =
+                            availableHeapBytes() > AI_REQUIRED_FREE_HEAP &&
+                            !OzielCameraCore.isSystemLowMemory()
 
-                        bitmap = PhotoBitmapDecoder.decode(
-                            app,
-                            originalUri
-                        )
+                        var aiSucceeded = false
 
-                        if (bitmap == null) {
+                        if (aiAllowed) {
+                            Log.i(TAG, "Attempting AI enhancement")
+
+                            aiSucceeded = AiZeroDceEnhancer.enhance(
+                                app,
+                                bitmap!!
+                            )
+                        } else {
+                            Log.i(
+                                TAG,
+                                "AI skipped; trying natural enhancement instead"
+                            )
+                        }
+
+                        // AI can partially modify its working bitmap before
+                        // failing. Decode a fresh original before fallback.
+                        if (aiAllowed && !aiSucceeded) {
+                            bitmap?.takeUnless { it.isRecycled }?.recycle()
+                            bitmap = null
+
+                            bitmap = PhotoBitmapDecoder.decode(
+                                app,
+                                originalUri
+                            )
+                        }
+
+                        val workingBitmap = bitmap
+
+                        if (workingBitmap == null) {
                             ProcessingResult(
                                 null,
                                 false,
-                                "Original saved; insufficient memory for enhancement."
+                                "Original saved; safe enhancement was unavailable."
                             )
                         } else {
-
-                            val workingBitmap = bitmap
-                                ?: throw IllegalStateException(
-                                    "Photo decoding returned no bitmap."
-                                )
-
-                            val aiSucceeded = AiZeroDceEnhancer.enhance(
-                                app,
-                                workingBitmap
-                            )
-
-                            if (!aiSucceeded) {
-                                // Never continue with a possibly partially
-                                // modified AI bitmap.
-                                workingBitmap.recycle()
-                                bitmap = null
-
-                                bitmap = PhotoBitmapDecoder.decode(
-                                    app,
-                                    originalUri
-                                )
+                            val enhanced = if (aiSucceeded) {
+                                true
+                            } else {
+                                Log.i(TAG, "Attempting natural enhancement")
+                                NaturalPhotoEnhancer.enhance(workingBitmap)
                             }
 
-                            val safeBitmap = bitmap
-
-                            if (safeBitmap == null) {
+                            if (!enhanced) {
                                 ProcessingResult(
                                     null,
                                     false,
-                                    "Original saved; safe enhancement was unavailable."
+                                    "Original saved; enhancement was skipped."
                                 )
                             } else {
+                                val enhancedUri = EnhancedPhotoSaver.save(
+                                    app,
+                                    originalUri,
+                                    workingBitmap
+                                )
 
-                                val enhanced = if (aiSucceeded) {
-                                    true
-                                } else {
-                                    NaturalPhotoEnhancer.enhance(
-                                        safeBitmap
-                                    )
-                                }
-
-                                if (!enhanced) {
+                                if (enhancedUri == null) {
                                     ProcessingResult(
                                         null,
                                         false,
-                                        "Original saved; enhancement was skipped."
+                                        "Original saved; enhanced copy could not be saved."
                                     )
                                 } else {
-
-                                    val enhancedUri = EnhancedPhotoSaver.save(
-                                        app,
-                                        originalUri,
-                                        safeBitmap
+                                    ProcessingResult(
+                                        enhancedUri,
+                                        true,
+                                        if (aiSucceeded) {
+                                            "AI-enhanced copy saved. Original preserved."
+                                        } else {
+                                            "Natural-enhanced copy saved. Original preserved."
+                                        }
                                     )
-
-                                    if (enhancedUri == null) {
-                                        ProcessingResult(
-                                            null,
-                                            false,
-                                            "Original saved; enhanced copy could not be saved."
-                                        )
-                                    } else {
-                                        ProcessingResult(
-                                            enhancedUri,
-                                            true,
-                                            if (aiSucceeded) {
-                                                "AI-enhanced copy saved. Original preserved."
-                                            } else {
-                                                "Natural-enhanced copy saved. Original preserved."
-                                            }
-                                        )
-                                    }
                                 }
                             }
                         }
                     }
-
                 } catch (error: OutOfMemoryError) {
-                    Log.e(
-                        TAG,
-                        "Memory exhausted during photo processing",
-                        error
-                    )
+                    Log.e(TAG, "Memory exhausted during photo processing", error)
 
                     ProcessingResult(
                         null,
                         false,
                         "Original saved; insufficient memory for enhancement."
                     )
-
                 } catch (error: Exception) {
-                    Log.e(
-                        TAG,
-                        "Photo processing failed",
-                        error
-                    )
+                    Log.e(TAG, "Photo processing failed", error)
 
                     ProcessingResult(
                         null,
                         false,
                         "Original saved; enhancement failed safely."
                     )
-
                 } finally {
-
                     try {
-                        bitmap
-                            ?.takeUnless { it.isRecycled }
-                            ?.recycle()
+                        bitmap?.takeUnless { it.isRecycled }?.recycle()
                     } catch (error: Exception) {
-                        Log.w(
-                            TAG,
-                            "Bitmap cleanup failed",
-                            error
-                        )
+                        Log.w(TAG, "Bitmap cleanup failed", error)
                     }
 
                     if (processingRegistered) {
                         OzielCameraCore.endProcessing()
                     }
+
                     busy.set(false)
                 }
 
@@ -215,26 +189,15 @@ object PhotoProcessingPipeline {
                     try {
                         onComplete(result)
                     } catch (error: Exception) {
-                        Log.e(
-                            TAG,
-                            "Completion callback failed",
-                            error
-                        )
+                        Log.e(TAG, "Completion callback failed", error)
                     }
                 }
             }
 
             true
-
         } catch (error: Exception) {
             busy.set(false)
-
-            Log.e(
-                TAG,
-                "Could not schedule photo processing",
-                error
-            )
-
+            Log.e(TAG, "Could not schedule photo processing", error)
             false
         }
     }

@@ -9,10 +9,12 @@ import android.util.Log
 object PhotoBitmapDecoder {
 
     private const val TAG = "OzielPhotoDecoder"
-    private const val MAX_PIXELS = 20_000_000L
-    private const val MAX_BITMAP_BYTES = 64L * 1024L * 1024L
-    private const val MEMORY_RESERVE = 24L * 1024L * 1024L
-    private const val EXTRA_OVERHEAD = 8L * 1024L * 1024L
+
+    // Keep the working bitmap small enough for low-memory devices.
+    private const val MAX_BITMAP_BYTES = 12L * 1024L * 1024L
+    private const val MEMORY_RESERVE = 12L * 1024L * 1024L
+    private const val EXTRA_OVERHEAD = 4L * 1024L * 1024L
+    private const val MAX_SOURCE_PIXELS = 100_000_000L
 
     fun decode(context: Context, uri: Uri): Bitmap? {
         val resolver = context.contentResolver
@@ -34,34 +36,56 @@ object PhotoBitmapDecoder {
                 return null
             }
 
-            val pixels = width.toLong() * height.toLong()
+            val sourcePixels = width.toLong() * height.toLong()
 
-            if (pixels > MAX_PIXELS) {
-                Log.w(TAG, "Image exceeds safe pixel limit: $pixels")
+            if (sourcePixels > MAX_SOURCE_PIXELS) {
+                Log.w(TAG, "Source image exceeds safe dimensions")
                 return null
             }
-
-            val requiredBytes = pixels * 4L + EXTRA_OVERHEAD
 
             val runtime = Runtime.getRuntime()
             val usedHeap = runtime.totalMemory() - runtime.freeMemory()
             val availableHeap = runtime.maxMemory() - usedHeap
+
             val safeBudget = minOf(
                 MAX_BITMAP_BYTES,
-                availableHeap - MEMORY_RESERVE
+                availableHeap - MEMORY_RESERVE - EXTRA_OVERHEAD
             )
 
-            if (safeBudget <= 0L || requiredBytes > safeBudget) {
+            if (safeBudget < 4L * 1024L * 1024L) {
                 Log.w(
                     TAG,
-                    "Not enough safe memory. Required=$requiredBytes, budget=$safeBudget"
+                    "Insufficient safe memory: available=${availableHeap / 1048576}MB"
                 )
                 return null
             }
 
+            // Increase sampling until the decoded bitmap fits the budget.
+            var sampleSize = 1
+
+            while (true) {
+                val sampledWidth =
+                    (width.toLong() + sampleSize - 1) / sampleSize
+
+                val sampledHeight =
+                    (height.toLong() + sampleSize - 1) / sampleSize
+
+                val estimatedBytes =
+                    sampledWidth * sampledHeight * 4L
+
+                if (estimatedBytes <= safeBudget) break
+
+                if (sampleSize >= 64) {
+                    Log.w(TAG, "Unable to find a safe image size")
+                    return null
+                }
+
+                sampleSize *= 2
+            }
+
             val options = BitmapFactory.Options().apply {
                 inJustDecodeBounds = false
-                inSampleSize = 1
+                inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inMutable = true
             }
@@ -70,7 +94,8 @@ object PhotoBitmapDecoder {
                 BitmapFactory.decodeStream(stream, null, options)
             } ?: return null
 
-            if (bitmap.isRecycled ||
+            if (
+                bitmap.isRecycled ||
                 !bitmap.isMutable ||
                 bitmap.config != Bitmap.Config.ARGB_8888
             ) {
@@ -78,7 +103,24 @@ object PhotoBitmapDecoder {
                 return null
             }
 
+            val actualBytes = bitmap.allocationByteCount.toLong()
+
+            if (actualBytes > MAX_BITMAP_BYTES ||
+                actualBytes > safeBudget
+            ) {
+                bitmap.recycle()
+                Log.w(TAG, "Decoded bitmap exceeds safe memory budget")
+                return null
+            }
+
+            Log.i(
+                TAG,
+                "Decoded ${bitmap.width}x${bitmap.height}, " +
+                    "sample=$sampleSize, memory=${actualBytes / 1048576}MB"
+            )
+
             bitmap
+
         } catch (error: OutOfMemoryError) {
             Log.e(TAG, "Memory exhausted while decoding photo", error)
             null
